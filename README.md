@@ -14,6 +14,10 @@ ARC observes system workloads, evaluates resource policies, and coordinates how 
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Status](https://img.shields.io/badge/Status-Experimental-orange)](#)
 
+<p align="center">
+  <img src="./ARC_ Adaptive Resource Control Cycle.png" alt="ARC — Adaptive Resource Contract Engine" width="100%">
+</p>
+
 [Overview](#overview) · [Features](#features) · [Getting Started](#getting-started) · [Documentation](#documentation)
 
 </div>

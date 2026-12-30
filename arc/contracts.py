@@ -11,6 +11,7 @@ Lifecycle:  IDLE -> PENDING -> ACTIVE -> RESTORING -> IDLE (cooldown)
 from __future__ import annotations
 
 import dataclasses
+import math
 import re
 import time
 from enum import Enum
@@ -99,9 +100,16 @@ def trigger_holds(trigger: Trigger, sample: SystemSample) -> bool:
         return OPS[t.op](value, t.threshold)
     if t.type == "battery_below":
         b = sample.battery
-        if b.percent is None:
+        # Three-valued sensor logic: unknown percent or unknown plug state
+        # must never fire (a sensor-less desktop reports plugged=None).
+        if b.percent is None or b.plugged is None or t.threshold is None:
             return False
-        return b.percent < t.threshold and not b.plugged
+        if b.plugged is not False:
+            return False
+        # Legacy hand-built triggers may carry the dataclass default ">=";
+        # battery_below is by definition a below-threshold condition.
+        op = t.op if t.op in ("<", "<=") else "<"
+        return OPS[op](b.percent, t.threshold)
     return False
 
 
@@ -109,66 +117,184 @@ def trigger_holds(trigger: Trigger, sample: SystemSample) -> bool:
 # Validation
 # ---------------------------------------------------------------------------
 
+def _finite_number(value, where: str, field: str, *, minimum=None, maximum=None) -> float:
+    """Validate a real numeric field. Strings/bools/NaN are schema errors,
+    not values to discover at enforcement time."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ContractError(f"{where}: {field} must be a number, got {value!r}")
+    result = float(value)
+    if not math.isfinite(result):
+        raise ContractError(f"{where}: {field} must be finite, got {value!r}")
+    if minimum is not None and result < minimum:
+        raise ContractError(f"{where}: {field} must be >= {minimum}, got {value!r}")
+    if maximum is not None and result > maximum:
+        raise ContractError(f"{where}: {field} must be <= {maximum}, got {value!r}")
+    return result
+
+
+def _int_value(value, where: str, field: str, *, minimum=None, maximum=None) -> int:
+    """Validate an integer field (integral floats accepted, strings not)."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        if not (isinstance(value, float) and math.isfinite(value) and value.is_integer()):
+            raise ContractError(f"{where}: {field} must be an integer, got {value!r}")
+    result = int(value)
+    if minimum is not None and result < minimum:
+        raise ContractError(f"{where}: {field} must be >= {minimum}, got {value!r}")
+    if maximum is not None and result > maximum:
+        raise ContractError(f"{where}: {field} must be <= {maximum}, got {value!r}")
+    return result
+
+
+def _validate_target(action: dict, where: str, atype: str) -> None:
+    target = action.get("target")
+    if atype == "log":
+        if target is not None and not isinstance(target, dict):
+            raise ContractError(f"{where}: action log target must be a mapping")
+        return
+    if not isinstance(target, dict) or ("match" not in target and "pid" not in target):
+        raise ContractError(f"{where}: action {atype} needs target.match or target.pid")
+    if "match" in target:
+        match = target["match"]
+        if not isinstance(match, str) or not match:
+            raise ContractError(f"{where}: action {atype} target.match must be a non-empty string")
+        try:
+            re.compile(match, re.IGNORECASE)
+        except re.error as e:
+            raise ContractError(
+                f"{where}: bad target.match regex for action {atype}: {e}") from e
+    if "pid" in target:
+        _int_value(target["pid"], where, f"action {atype} target.pid", minimum=1)
+    if "limit" in target:
+        _int_value(target["limit"], where, f"action {atype} target.limit", minimum=1)
+
+
+def _validate_action_fields(action: dict, where: str, atype: str) -> None:
+    if atype == "set_nice":
+        if "nice" not in action:
+            raise ContractError(f"{where}: action set_nice requires 'nice'")
+        _int_value(action["nice"], where, "action set_nice nice", minimum=-20, maximum=19)
+    elif atype == "set_affinity":
+        cpus = action.get("cpus")
+        if not isinstance(cpus, list) or not cpus:
+            raise ContractError(f"{where}: action set_affinity requires a non-empty 'cpus' list")
+        for cpu in cpus:
+            _int_value(cpu, where, "action set_affinity cpus entry", minimum=0)
+    elif atype == "cgroup_limit":
+        group = action.get("group", "arc_managed")
+        if (not isinstance(group, str) or not group or group in (".", "..")
+                or "/" in group or "\\" in group):
+            raise ContractError(f"{where}: action cgroup_limit has an invalid 'group' name")
+        if "cpu_quota" in action:
+            _int_value(action["cpu_quota"], where, "action cgroup_limit cpu_quota", minimum=1)
+        if "mem_max" in action:
+            _int_value(action["mem_max"], where, "action cgroup_limit mem_max", minimum=1)
+    elif atype == "log":
+        if "message" in action and not isinstance(action["message"], str):
+            raise ContractError(f"{where}: action log 'message' must be a string")
+    if "optional" in action and not isinstance(action["optional"], bool):
+        raise ContractError(f"{where}: action {atype} 'optional' must be true/false")
+
+
 def validate_contract_dict(d: dict, index: int = 0) -> Contract:
-    where = f"contract #{index + 1}" + (f" ({d.get('name')})" if d.get("name") else "")
-    if not d.get("name"):
+    if not isinstance(d, dict):
+        raise ContractError(
+            f"contract #{index + 1}: must be a mapping, got {type(d).__name__}")
+    name = d.get("name")
+    where = f"contract #{index + 1}" + (f" ({name})" if isinstance(name, str) and name else "")
+    if not isinstance(name, str) or not name.strip():
         raise ContractError(f"{where}: missing 'name'")
+
     trig = d.get("trigger")
     if not isinstance(trig, dict):
         raise ContractError(f"{where}: missing 'trigger' block")
     ttype = trig.get("type")
     if ttype not in VALID_TRIGGER_TYPES:
         raise ContractError(f"{where}: trigger.type must be one of {sorted(VALID_TRIGGER_TYPES)}")
-    if ttype in ("process_appears", "process_disappears") and not trig.get("match"):
-        raise ContractError(f"{where}: trigger.match regex required for {ttype}")
+
+    match = trig.get("match")
+    if ttype in ("process_appears", "process_disappears"):
+        if not isinstance(match, str) or not match:
+            raise ContractError(f"{where}: trigger.match regex required for {ttype}")
+    elif match is not None and (not isinstance(match, str) or not match):
+        raise ContractError(f"{where}: trigger.match must be a non-empty string")
+
+    op = trig.get("op", "<" if ttype == "battery_below" else ">=")
+    if op not in OPS:
+        raise ContractError(f"{where}: unknown trigger.op {op!r}")
+    if ttype == "battery_below" and op not in ("<", "<="):
+        raise ContractError(f"{where}: battery_below trigger.op must be '<' or '<='")
+
+    threshold = None
     if ttype == "metric_threshold":
         if trig.get("metric") not in VALID_METRICS:
             raise ContractError(f"{where}: trigger.metric must be one of {sorted(VALID_METRICS)}")
-        if trig.get("op", ">=") not in OPS:
-            raise ContractError(f"{where}: unknown trigger.op {trig.get('op')!r}")
         if trig.get("threshold") is None:
             raise ContractError(f"{where}: trigger.threshold required")
-    if ttype == "battery_below" and trig.get("threshold") is None:
-        raise ContractError(f"{where}: trigger.threshold required for battery_below")
+        threshold = _finite_number(trig["threshold"], where, "trigger.threshold")
+    elif ttype == "battery_below":
+        if trig.get("threshold") is None:
+            raise ContractError(f"{where}: trigger.threshold required for battery_below")
+        threshold = _finite_number(
+            trig["threshold"], where, "trigger.threshold", minimum=0, maximum=100)
+
+    for_sec = _finite_number(trig.get("for_sec", 0.0), where, "trigger.for_sec", minimum=0)
+    debounce_sec = _finite_number(
+        trig.get("debounce_sec", 0.5), where, "trigger.debounce_sec", minimum=0)
 
     actions = d.get("actions")
     if not isinstance(actions, list) or not actions:
         raise ContractError(f"{where}: 'actions' must be a non-empty list")
-    for a in actions:
+    for pos, a in enumerate(actions):
+        if not isinstance(a, dict):
+            raise ContractError(
+                f"{where}: actions[{pos}] must be a mapping, got {type(a).__name__}")
         if a.get("type") not in VALID_ACTION_TYPES:
             raise ContractError(f"{where}: unknown action.type {a.get('type')!r}")
-        if a["type"] != "log" and not (a.get("target") or {}).get("match") and not (a.get("target") or {}).get("pid"):
-            raise ContractError(f"{where}: action {a['type']} needs target.match or target.pid")
+        _validate_target(a, where, a["type"])
+        _validate_action_fields(a, where, a["type"])
 
     restore = d.get("restore") or {}
+    if not isinstance(restore, dict):
+        raise ContractError(f"{where}: 'restore' must be a mapping")
     mode = restore.get("mode", "on_trigger_clear")
     if mode not in VALID_RESTORE_MODES:
         raise ContractError(f"{where}: restore.mode must be one of {sorted(VALID_RESTORE_MODES)}")
-    if mode == "after_timeout" and not restore.get("timeout_sec"):
+    timeout_sec = None
+    if restore.get("timeout_sec") is not None:
+        timeout_sec = _finite_number(
+            restore["timeout_sec"], where, "restore.timeout_sec", minimum=0)
+    if mode == "after_timeout" and timeout_sec is None:
         raise ContractError(f"{where}: restore.timeout_sec required for after_timeout")
 
     try:
         trigger = Trigger(
             type=ttype,
-            match=trig.get("match"),
+            match=match,
             metric=trig.get("metric"),
-            op=trig.get("op", ">="),
-            threshold=trig.get("threshold"),
-            for_sec=float(trig.get("for_sec", 0.0)),
-            debounce_sec=float(trig.get("debounce_sec", 0.5)),
+            op=op,
+            threshold=threshold,
+            for_sec=for_sec,
+            debounce_sec=debounce_sec,
         ).compile()
     except re.error as e:
         raise ContractError(f"{where}: bad trigger.match regex: {e}") from e
 
+    description = d.get("description", "")
+    if not isinstance(description, str):
+        raise ContractError(f"{where}: 'description' must be a string")
+    enabled = d.get("enabled", True)
+    if not isinstance(enabled, bool):
+        raise ContractError(f"{where}: 'enabled' must be true/false")
+
     return Contract(
-        name=str(d["name"]),
-        description=str(d.get("description", "")),
+        name=name,
+        description=description,
         trigger=trigger,
         actions=actions,
         restore_mode=mode,
-        restore_timeout_sec=restore.get("timeout_sec"),
-        cooldown_sec=float(d.get("cooldown_sec", 3.0)),
-        enabled=bool(d.get("enabled", True)),
+        restore_timeout_sec=timeout_sec,
+        cooldown_sec=_finite_number(d.get("cooldown_sec", 3.0), where, "cooldown_sec", minimum=0),
+        enabled=enabled,
     )
 
 
@@ -176,7 +302,19 @@ def load_contracts(path: str) -> list:
     import yaml
 
     with open(path, encoding="utf-8") as f:
-        data = yaml.safe_load(f)
-    if not data or "contracts" not in data:
+        try:
+            data = yaml.safe_load(f)
+        except yaml.YAMLError as e:
+            raise ContractError(f"invalid YAML: {e}") from e
+    if not isinstance(data, dict) or "contracts" not in data:
         raise ContractError("file must contain a top-level 'contracts' list")
-    return [validate_contract_dict(c, i) for i, c in enumerate(data["contracts"])]
+    raw = data["contracts"]
+    if not isinstance(raw, list) or not raw:
+        raise ContractError("'contracts' must be a non-empty list")
+    contracts = [validate_contract_dict(c, i) for i, c in enumerate(raw)]
+    seen: set = set()
+    for c in contracts:
+        if c.name in seen:
+            raise ContractError(f"duplicate contract name {c.name!r}")
+        seen.add(c.name)
+    return contracts

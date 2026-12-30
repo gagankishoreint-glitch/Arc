@@ -139,3 +139,86 @@ class TestEndToEnd:
         eng._deactivate(rt, time.time())
         assert rt.state == State.IDLE
         assert rt.applied_changes == []
+
+    def test_executor_exception_rolls_back_partial_activation(self):
+        """An exception in a later action must not orphan earlier OS changes
+        (tests-first for Stage 1 fault containment)."""
+        from arc.contracts import State
+        from arc.events import BatteryInfo, ProcessInfo, SystemSample
+
+        class ExplodingExecutor(BaseExecutor):
+            def __init__(self):
+                super().__init__(journal=self.journal_list)
+                self.calls = 0
+                self.restored = []
+
+            journal_list = []
+
+            def apply(self, action, sample):
+                self.calls += 1
+                if self.calls == 2:
+                    raise RuntimeError("boom mid-activation")
+                return super().apply(action, sample)
+
+            def restore(self, change):
+                self.restored.append(change)
+                return super().restore(change)
+
+        contract = validate_contract_dict({
+            "name": "boom", "trigger": {"type": "process_appears", "match": "worker"},
+            "actions": [
+                {"type": "set_nice", "target": {"match": "worker"}, "nice": 10},
+                {"type": "set_nice", "target": {"match": "worker"}, "nice": 19},
+            ],
+            "restore": {"mode": "on_trigger_clear"},
+        })
+        executor = ExplodingExecutor()
+        log = ExecutionLog(echo=False)
+        eng = ArcEngine([contract], monitor=object(), executor=executor, log=log)
+        rt = eng.contracts[0]
+        proc = ProcessInfo(pid=7777, name="worker", cmdline="worker", cpu_percent=1.0,
+                           mem_percent=0.1, nice=0, status="running", create_time=1.0)
+        eng.last_sample = SystemSample(time.time(), 0, 0, 0, BatteryInfo(None, None), [proc])
+        eng._activate(rt, time.time())  # must not raise
+        assert len(executor.restored) == 1          # first change rolled back
+        assert rt.applied_changes == []             # nothing orphaned
+        assert rt.state != State.ACTIVE             # activation did not half-commit
+        assert "RuntimeError" in rt.last_error
+        assert any(e["event"] == "WARN" for e in log.entries)
+
+    def test_failed_rollback_retains_changes_for_shutdown_retry(self):
+        from arc.contracts import State
+        from arc.events import BatteryInfo, ProcessInfo, SystemSample
+
+        class ExplodingExecutor(BaseExecutor):
+            def __init__(self):
+                super().__init__()
+                self.calls = 0
+
+            def apply(self, action, sample):
+                self.calls += 1
+                if self.calls == 2:
+                    raise ValueError("bad action value")
+                return super().apply(action, sample)
+
+            def restore(self, change):
+                return False  # rollback cannot undo it right now
+
+        contract = validate_contract_dict({
+            "name": "boom2", "trigger": {"type": "process_appears", "match": "worker"},
+            "actions": [
+                {"type": "set_nice", "target": {"match": "worker"}, "nice": 10},
+                {"type": "set_nice", "target": {"match": "worker"}, "nice": 19},
+            ],
+            "restore": {"mode": "on_trigger_clear"},
+        })
+        eng = ArcEngine([contract], monitor=object(), executor=ExplodingExecutor(),
+                        log=ExecutionLog(echo=False))
+        rt = eng.contracts[0]
+        proc = ProcessInfo(pid=7778, name="worker", cmdline="worker", cpu_percent=1.0,
+                           mem_percent=0.1, nice=0, status="running", create_time=1.0)
+        eng.last_sample = SystemSample(time.time(), 0, 0, 0, BatteryInfo(None, None), [proc])
+        eng._activate(rt, time.time())  # must not raise
+        assert len(rt.applied_changes) == 1         # retained, not dropped
+        assert rt.state == State.ACTIVE             # shutdown/deactivate will retry
+        assert "ValueError" in rt.last_error

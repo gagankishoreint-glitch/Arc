@@ -96,3 +96,103 @@ class TestTriggerEval:
         t = validate_contract_dict(d).trigger
         assert trigger_holds(t, make_sample([proc("render")])) is False
         assert trigger_holds(t, make_sample([proc("bash")])) is True
+
+
+class TestValidationHardening:
+    """Malformed contracts must fail at load with ContractError, never at
+    runtime on the coordinator thread (tests-first for Stage 1)."""
+
+    def _bad(self, d):
+        with pytest.raises(ContractError):
+            validate_contract_dict(d)
+
+    def test_bad_action_regex_rejected_at_load(self):
+        self._bad(minimal(actions=[
+            {"type": "set_nice", "target": {"match": "([unclosed"}, "nice": 5}]))
+
+    def test_string_numbers_rejected(self):
+        self._bad(minimal(actions=[
+            {"type": "set_nice", "target": {"match": "gcc"}, "nice": "not-an-int"}]))
+        self._bad(minimal(restore={"mode": "after_timeout", "timeout_sec": "1.5"}))
+        self._bad(minimal(trigger={
+            "type": "metric_threshold", "metric": "cpu_percent", "threshold": "80"}))
+
+    def test_zero_timeout_is_valid(self):
+        c = validate_contract_dict(minimal(
+            restore={"mode": "after_timeout", "timeout_sec": 0}))
+        assert c.restore_timeout_sec == 0.0
+
+    def test_negative_and_nan_durations_rejected(self):
+        self._bad(minimal(trigger={
+            "type": "metric_threshold", "metric": "cpu_percent",
+            "threshold": 80, "for_sec": -1}))
+        self._bad(minimal(trigger={
+            "type": "metric_threshold", "metric": "cpu_percent",
+            "threshold": float("nan")}))
+        self._bad(minimal(trigger={
+            "type": "process_appears", "match": "gcc", "debounce_sec": -0.5}))
+        self._bad(minimal(cooldown_sec=-1))
+
+    def test_bool_is_not_a_number(self):
+        self._bad(minimal(trigger={
+            "type": "metric_threshold", "metric": "cpu_percent", "threshold": True}))
+
+    def test_non_dict_contract_and_action_rejected(self):
+        self._bad("not-a-dict")
+        self._bad(minimal(actions=["set_nice"]))
+        self._bad(minimal(restore="later"))
+
+    def test_pid_must_be_positive_int(self):
+        self._bad(minimal(actions=[
+            {"type": "set_nice", "target": {"pid": -5}, "nice": 5}]))
+        self._bad(minimal(actions=[
+            {"type": "set_nice", "target": {"pid": "123"}, "nice": 5}]))
+
+    def test_nice_range_enforced(self):
+        self._bad(minimal(actions=[
+            {"type": "set_nice", "target": {"match": "gcc"}, "nice": 99}]))
+
+    def test_affinity_cpus_must_be_int_list(self):
+        self._bad(minimal(actions=[
+            {"type": "set_affinity", "target": {"match": "gcc"}, "cpus": "0,1"}]))
+        self._bad(minimal(actions=[
+            {"type": "set_affinity", "target": {"match": "gcc"}, "cpus": []}]))
+        self._bad(minimal(actions=[
+            {"type": "set_affinity", "target": {"match": "gcc"}, "cpus": [-1]}]))
+
+    def test_battery_unknown_plugged_state_never_fires(self):
+        t = validate_contract_dict(minimal(
+            trigger={"type": "battery_below", "threshold": 25})).trigger
+        assert trigger_holds(t, make_sample(battery=BatteryInfo(18.0, None))) is False
+
+    def test_battery_op_must_be_below_sense(self):
+        self._bad(minimal(trigger={
+            "type": "battery_below", "threshold": 25, "op": ">="}))
+        t = validate_contract_dict(minimal(trigger={
+            "type": "battery_below", "threshold": 25, "op": "<="})).trigger
+        assert trigger_holds(t, make_sample(battery=BatteryInfo(25.0, False))) is True
+
+    def test_duplicate_names_rejected(self, tmp_path):
+        p = tmp_path / "c.yaml"
+        p.write_text(
+            "contracts:\n"
+            "  - name: dup\n"
+            "    trigger: {type: process_appears, match: gcc}\n"
+            "    actions: [{type: log}]\n"
+            "  - name: dup\n"
+            "    trigger: {type: process_appears, match: make}\n"
+            "    actions: [{type: log}]\n")
+        with pytest.raises(ContractError):
+            load_contracts(str(p))
+
+    def test_non_list_contracts_rejected(self, tmp_path):
+        p = tmp_path / "c.yaml"
+        p.write_text("contracts: 42\n")
+        with pytest.raises(ContractError):
+            load_contracts(str(p))
+
+    def test_malformed_yaml_is_contract_error(self, tmp_path):
+        p = tmp_path / "c.yaml"
+        p.write_text("contracts: [unclosed\n")
+        with pytest.raises(ContractError):
+            load_contracts(str(p))

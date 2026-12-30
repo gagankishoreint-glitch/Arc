@@ -5,6 +5,8 @@ import threading
 import time
 import urllib.request
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from arc.actions import BaseExecutor
@@ -38,6 +40,7 @@ class TestDashboard:
         state = Dashboard(eng).state()
         for key in ("ts", "caps", "metrics", "contracts", "events", "samples"):
             assert key in state
+        assert state["capabilities"]["process_snapshot"]["state"] == "available"
         assert state["contracts"][0]["name"] == "web-demo"
         assert state["contracts"][0]["state"] in ("IDLE", "PENDING", "ACTIVE", "RESTORING")
 
@@ -84,3 +87,48 @@ def test_serve_function_defaults_to_loopback():
         httpd.shutdown()
         httpd.server_close()
         httpd.server_close()
+
+
+class TestWebHardening:
+    def test_unknown_path_returns_404(self):
+        import urllib.error
+
+        eng = make_engine()
+        httpd = serve(eng, host="127.0.0.1", port=0)
+        port = httpd.server_address[1]
+        try:
+            with pytest.raises(urllib.error.HTTPError) as ei:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/nope", timeout=5)
+            assert ei.value.code == 404
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_page_escapes_untrusted_values(self):
+        from arc.web import PAGE
+
+        assert "function esc(" in PAGE
+        assert "${esc(c.name)}" in PAGE
+        assert "${esc(c.desc)}" in PAGE
+        assert "${esc(e.contract)}" in PAGE
+        # unescaped interpolations of server/attacker-controlled data must go
+        assert "${c.name}" not in PAGE
+        assert "${c.desc}" not in PAGE
+        assert "${e.contract}" not in PAGE
+        assert "${s.proc_names[a.pid]" not in PAGE
+
+    def test_proc_names_prefer_sample_name_over_pid_string(self):
+        from arc.actions import AppliedChange
+        from arc.events import BatteryInfo, ProcessInfo, SystemSample
+
+        eng = make_engine()
+        proc = ProcessInfo(pid=9100, name="cc1plus", cmdline="cc1plus",
+                           cpu_percent=1.0, mem_percent=0.1, nice=0,
+                           status="running", create_time=1.0)
+        eng.last_sample = SystemSample(ts=0.0, cpu_percent=0, mem_percent=0,
+                                       load1=0, battery=BatteryInfo(None, None),
+                                       procs=[proc])
+        eng.contracts[0].applied_changes = [
+            AppliedChange("set_nice", 9100, 1.0, {"nice": 0}, {"nice": 5})]
+        state = Dashboard(eng).state()
+        assert state["proc_names"][9100] == "cc1plus"

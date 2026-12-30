@@ -136,6 +136,40 @@ python -m arc web --contracts contracts/examples/full_suite.yaml
 
 The web interface is intended for local use by default.
 
+Run a workload under ARC supervision — no YAML needed. ARC records the
+workload's identity and original state, applies its default
+workload-priority policy as an owned, journaled transaction, monitors the
+workload, restores what it changed (verified by read-back), and writes a
+receipt to `logs/arc-run-*.json`:
+
+```bash
+python -m arc run -- make test
+python -m arc run --protect-foreground -- <command>   # also deprioritise other heavy processes
+```
+
+ARC's own lines go to stderr (the workload keeps stdout) and are labelled
+`[Applied]`, `[Skipped]`, `[Unsupported]`, `[Failed]`, `[Restored]`,
+`[Restoration unverified]`, or `[Recovery required]` — success is only
+claimed when verified. Exit code is the workload's, 124 on timeout
+(`--duration`), 128+signal on interruption, or 3 when a restoration could
+not be verified. `arc run --contracts FILE` remains the contract-engine mode.
+
+Diagnose, browse history, explain, and recover when ARC itself is interrupted:
+
+```bash
+python -m arc doctor     # capabilities, journal and lock health
+python -m arc history    # past sessions and workload receipts
+python -m arc recover    # retry restoring any pending changes
+```
+
+Explain what ARC changed, why, and whether anything is still unresolved:
+
+```bash
+python -m arc explain            # latest log in ./logs + recovery-journal state
+python -m arc recovery status    # unresolved recovery records (exit 1 while any exist)
+python -m arc recovery retry     # re-attempt recovery of pending records
+```
+
 ## Project Structure
 
 ```text
@@ -152,6 +186,8 @@ ARC/
 ## Documentation
 
 - [How ARC Works](docs/HOW_ARC_WORKS.md)
+- [Architecture](docs/ARCHITECTURE.md)
+- [Reliability Program](docs/RELIABILITY_PROGRAM.md)
 - [Demo Guide](DEMO_GUIDE.md)
 - [Roadmap](ROADMAP.md)
 - [Gap Analysis](GAP_ANALYSIS.md)

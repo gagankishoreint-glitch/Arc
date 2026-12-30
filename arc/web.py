@@ -15,7 +15,9 @@ import json
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
 
+from .capability import CapabilityRegistry
 from .platform_compat import capabilities
 
 PAGE = """<!DOCTYPE html>
@@ -107,17 +109,21 @@ PAGE = """<!DOCTYPE html>
   <footer id="caps"></footer>
 </main>
 <script>
+function esc(v) {
+  return String(v ?? "").replace(/[&<>"']/g, ch =>
+    ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[ch]));
+}
 function gauge(el, label, pct, color, extra) {
   pct = Math.max(0, Math.min(100, pct));
   const r=52, c=Math.PI*r, off=c*(1-pct/100);
   el.innerHTML = `
     <svg class="g" viewBox="0 0 120 70">
       <path d="M10,60 A ${r} ${r} 0 0 1 110,60" fill="none" stroke="#334155" stroke-width="11" stroke-linecap="round"/>
-      <path d="M10,60 A ${r} ${r} 0 0 1 110,60" fill="none" stroke="${color}" stroke-width="11"
+      <path d="M10,60 A ${r} ${r} 0 0 1 110,60" fill="none" stroke="${esc(color)}" stroke-width="11"
             stroke-linecap="round" stroke-dasharray="${c}" stroke-dashoffset="${off}"/>
     </svg>
-    <div class="val" style="color:${color}">${extra !== undefined ? extra : pct.toFixed(1)+'%'}</div>
-    <div class="lbl">${label}</div>`;
+    <div class="val" style="color:${esc(color)}">${esc(extra !== undefined ? extra : pct.toFixed(1)+'%')}</div>
+    <div class="lbl">${esc(label)}</div>`;
 }
 function fmtChg(prev, neu) {
   const keys = new Set([...Object.keys(prev||{}), ...Object.keys(neu||{})]);
@@ -125,7 +131,7 @@ function fmtChg(prev, neu) {
   keys.forEach(k => {
     const o = prev ? prev[k] : undefined, n = neu ? neu[k] : undefined;
     if (JSON.stringify(o) === JSON.stringify(n)) return;
-    parts.push(`${k}: <span class="old">${JSON.stringify(o)}</span> &rarr; <span class="chg">${JSON.stringify(n)}</span>`);
+    parts.push(`${esc(k)}: <span class="old">${esc(JSON.stringify(o))}</span> &rarr; <span class="chg">${esc(JSON.stringify(n))}</span>`);
   });
   return parts.join("<br>") || "applied";
 }
@@ -144,28 +150,28 @@ async function tick() {
           m.load1 === null ? "n/a" : m.load1.toFixed(2));
 
     document.getElementById("contracts").innerHTML = s.contracts.map(c => `
-      <div class="card contract ${c.state}" style="padding:12px 14px">
+      <div class="card contract ${esc(c.state)}" style="padding:12px 14px">
         <div style="display:flex; align-items:center; gap:10px">
-          <strong>${c.name}</strong>
-          <span class="badge b-${c.state}">${c.state}</span>
-          <span style="margin-left:auto; font-size:11px; color:var(--muted)">trigger: ${c.trigger}
-          &nbsp;|&nbsp; activations: ${c.activations} &nbsp;|&nbsp; restorations: ${c.restorations}</span>
+          <strong>${esc(c.name)}</strong>
+          <span class="badge b-${esc(c.state)}">${esc(c.state)}</span>
+          <span style="margin-left:auto; font-size:11px; color:var(--muted)">trigger: ${esc(c.trigger)}
+          &nbsp;|&nbsp; activations: ${esc(c.activations)} &nbsp;|&nbsp; restorations: ${esc(c.restorations)}</span>
         </div>
-        <div class="desc">${c.desc}</div>
+        <div class="desc">${esc(c.desc)}</div>
       </div>`).join("");
 
     const rows = [];
     s.contracts.forEach(c => (c.applied || []).forEach(a => rows.push(`
-      <tr><td>${c.name}</td><td>${a.action}</td><td>${a.pid}</td>
-          <td>${s.proc_names[a.pid] || "?"}</td><td>${fmtChg(a.prev, a.new)}</td></tr>`)));
+      <tr><td>${esc(c.name)}</td><td>${esc(a.action)}</td><td>${esc(a.pid)}</td>
+          <td>${esc(s.proc_names[a.pid] || "?")}</td><td>${fmtChg(a.prev, a.new)}</td></tr>`)));
     document.getElementById("procs").innerHTML =
       rows.length ? rows.join("") : `<tr><td colspan="5" style="color:var(--muted)">no contracts active</td></tr>`;
 
     document.getElementById("feed").innerHTML = s.events.slice().reverse().map(e => `
-      <div class="row flash"><span class="t">${e.wall}</span>
-        <span class="e e-${e.event}">${e.event}</span>
-        <span>${e.contract}</span>
-        <span style="color:var(--muted)">${Object.keys(e).filter(k=>!["ts","wall","event","contract"].includes(k)).map(k=>k+"="+JSON.stringify(e[k])).join(" ").slice(0,110)}</span>
+      <div class="row flash"><span class="t">${esc(e.wall)}</span>
+        <span class="e e-${esc(e.event)}">${esc(e.event)}</span>
+        <span>${esc(e.contract)}</span>
+        <span style="color:var(--muted)">${esc(Object.keys(e).filter(k=>!["ts","wall","event","contract"].includes(k)).map(k=>k+"="+JSON.stringify(e[k])).join(" ").slice(0,110))}</span>
       </div>`).join("");
 
     document.getElementById("caps").textContent =
@@ -217,12 +223,15 @@ class Dashboard:
                 "applied": applied,
             })
         if sample:
+            # Prefer the live process name over the pid-string fallback used
+            # for changes whose process has already left the sample.
             for p in sample.procs:
-                proc_names.setdefault(p.pid, p.name)
+                proc_names[p.pid] = p.name
         return {
             "ts": time.time(),
             "uptime": round(time.time() - self.t0, 1),
             "caps": capabilities(),
+            "capabilities": CapabilityRegistry().snapshot(),
             "metrics": metrics,
             "contracts": contracts,
             "proc_names": proc_names,
@@ -237,15 +246,29 @@ def make_handler(dashboard: Dashboard):
             pass  # keep the console clean; ARC has its own execution log
 
         def do_GET(self):
-            if self.path.startswith("/api/state"):
+            path = urlsplit(self.path).path
+            if path == "/api/state":
                 body = json.dumps(dashboard.state()).encode()
                 ctype = "application/json"
-            else:
+            elif path in ("/", "/index.html"):
                 body = PAGE.encode()
                 ctype = "text/html; charset=utf-8"
+            else:
+                self.send_error(404, "Not Found")
+                return
             self.send_response(200)
             self.send_header("Content-Type", ctype)
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            # The page is a single inline document; this still blocks framing
+            # and any future external subresource loads. Escaping (esc()) is
+            # the primary XSS defense for server-supplied data.
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; script-src 'unsafe-inline'; "
+                "style-src 'unsafe-inline'; connect-src 'self'; "
+                "img-src data:; frame-ancestors 'none'")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)

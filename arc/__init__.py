@@ -6,4 +6,8 @@ system conditions and dynamically enforces user-defined resource contracts
 """
 
 __version__ = "1.0.0"
-__all__ = ["engine", "contracts", "actions", "monitors", "events", "logger", "config"]
+__all__ = [
+    "actions", "adapters", "capability", "cli", "contracts", "dashboard",
+    "engine", "errors", "events", "logger", "monitors", "platform_compat",
+    "recovery", "resource_intelligence", "transactions", "verification", "web",
+]

@@ -34,28 +34,42 @@ def wsl_battery(timeout: float = 4.0) -> BatteryInfo:
           "else { Write-Output 'none' }")
     for exe in ("powershell.exe", "pwsh.exe"):
         try:
-            out = subprocess.run(
+            result = subprocess.run(
                 [exe, "-NoProfile", "-NonInteractive", "-Command", ps],
                 capture_output=True, text=True, timeout=timeout,
-            ).stdout.strip()
+            )
         except (FileNotFoundError, subprocess.SubprocessError, OSError):
             continue
-        return parse_wsl_battery(out)
+        if getattr(result, "returncode", 0) != 0:
+            continue  # failed invocation: its stdout is not battery data
+        return parse_wsl_battery((result.stdout or "").strip())
     return BatteryInfo(None, None)
 
 
+# Win32_Battery.BatteryStatus: 1 discharging, 2 on AC, 3 fully charged,
+# 4 low, 5 critical, 6-9 charging variants, 10 undefined, 11 best estimate.
+_WSL_PLUGGED_STATUSES = {2, 3, 6, 7, 8, 9}
+_WSL_UNPLUGGED_STATUSES = {1, 4, 5}
+
+
 def parse_wsl_battery(out: str) -> BatteryInfo:
-    """"percent,status" -> BatteryInfo. Win32_Battery status: 1=discharging, 2=AC."""
+    """"percent,status" -> BatteryInfo with honest unknown plug states."""
     out = (out or "").strip()
     if not out or out.lower() == "none":
         return BatteryInfo(None, None)
     try:
         pct_s, status_s = out.split(",")[:2]
         percent = float(pct_s)
-        plugged = int(status_s) == 2
-        return BatteryInfo(percent, plugged)
+        status = int(status_s)
     except (ValueError, TypeError):
         return BatteryInfo(None, None)
+    if status in _WSL_PLUGGED_STATUSES:
+        plugged = True
+    elif status in _WSL_UNPLUGGED_STATUSES:
+        plugged = False
+    else:
+        plugged = None  # undefined/best-estimate must not guess "unplugged"
+    return BatteryInfo(percent, plugged)
 
 
 class RealMonitor:

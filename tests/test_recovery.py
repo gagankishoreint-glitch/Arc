@@ -345,3 +345,120 @@ def test_boot_identity_unknown_when_boot_time_unavailable(monkeypatch):
         raise OSError("not available")
     monkeypatch.setattr(psutil, "boot_time", unavailable)
     assert recovery.current_boot_id() == "unknown"
+
+
+class TestRecoveryCli:
+    """Operator escape hatch for fail-closed startup recovery."""
+
+    def _journal_with_pending(self, tmp_path, action="unsupported_action"):
+        import os
+        import psutil
+        from arc.recovery import RecoveryJournal
+
+        state = tmp_path / "state"
+        journal = RecoveryJournal(state / "recovery.sqlite3")
+        process = psutil.Process(os.getpid())
+        op = journal.prepare(
+            action_type=action, pid=process.pid,
+            process_create_time=process.create_time(),
+            previous_state={"nice": process.nice()},
+            requested_state={"nice": process.nice()},
+        )
+        journal.close()
+        return state, op
+
+    def test_status_reports_pending_and_exits_nonzero(self, tmp_path, capsys):
+        from arc.cli import main
+
+        state, op = self._journal_with_pending(tmp_path)
+        rc = main(["recovery", "status", "--state-dir", str(state)])
+        out = capsys.readouterr().out
+        assert rc == 1
+        assert op in out
+        assert "unsupported_action" in out
+
+    def test_status_clean_exits_zero(self, tmp_path, capsys):
+        from arc.cli import main
+
+        rc = main(["recovery", "status", "--state-dir", str(tmp_path / "state")])
+        out = capsys.readouterr().out
+        assert rc == 0
+        assert "no unresolved" in out
+
+    def test_status_json(self, tmp_path, capsys):
+        import json as _json
+
+        from arc.cli import main
+
+        state, op = self._journal_with_pending(tmp_path)
+        rc = main(["recovery", "status", "--state-dir", str(state), "--json"])
+        data = _json.loads(capsys.readouterr().out)
+        assert rc == 1
+        assert data["pending"][0]["operation_id"] == op
+
+    def test_abandon_requires_reason_and_clears_record(self, tmp_path, capsys):
+        from arc.cli import main
+        from arc.recovery import RecoveryJournal
+
+        state, op = self._journal_with_pending(tmp_path)
+        with pytest.raises(SystemExit):
+            main(["recovery", "abandon", op, "--state-dir", str(state)])
+        rc = main(["recovery", "abandon", op, "--reason",
+                   "process exited long ago; verified manually",
+                   "--state-dir", str(state)])
+        assert rc == 0
+        journal = RecoveryJournal(state / "recovery.sqlite3")
+        assert journal.pending() == []
+        journal.close()
+
+    def test_abandon_unknown_id_fails(self, tmp_path, capsys):
+        from arc.cli import main
+
+        rc = main(["recovery", "abandon", "no-such-id", "--reason", "x",
+                   "--state-dir", str(tmp_path / "state")])
+        assert rc == 1
+        captured = capsys.readouterr()
+        assert "no-such-id" in captured.out + captured.err
+
+    def test_retry_unsupported_stays_pending(self, tmp_path, capsys):
+        from arc.cli import main
+        from arc.recovery import RecoveryJournal
+
+        state, op = self._journal_with_pending(tmp_path)
+        rc = main(["recovery", "retry", "--state-dir", str(state)])
+        assert rc == 1
+        journal = RecoveryJournal(state / "recovery.sqlite3")
+        assert len(journal.pending()) == 1
+        journal.close()
+
+    def test_retry_restores_supported_record(self, tmp_path, capsys):
+        import os
+
+        import psutil
+
+        from arc.cli import main
+        from arc.recovery import RecoveryJournal, current_boot_id
+
+        if current_boot_id() == "unknown":
+            pytest.skip("boot identity unavailable on this platform")
+        state, op = self._journal_with_pending(tmp_path, action="set_nice")
+        rc = main(["recovery", "retry", "--state-dir", str(state)])
+        assert rc == 0
+        journal = RecoveryJournal(state / "recovery.sqlite3")
+        assert journal.pending() == []
+        journal.close()
+
+    def test_mutating_commands_refuse_while_instance_running(self, tmp_path, capsys):
+        from arc.cli import main
+        from arc.recovery import ProcessLock
+
+        state, op = self._journal_with_pending(tmp_path)
+        lock = ProcessLock(state / "arc.lock")
+        assert lock.acquire()
+        try:
+            rc = main(["recovery", "retry", "--state-dir", str(state)])
+        finally:
+            lock.release()
+        assert rc == 1
+        captured = capsys.readouterr()
+        assert "another ARC instance" in captured.out + captured.err

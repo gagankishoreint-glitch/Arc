@@ -61,6 +61,7 @@ class RecoveryJournal:
                 previous_state TEXT NOT NULL,
                 requested_state TEXT NOT NULL,
                 status TEXT NOT NULL CHECK(status IN ('prepared','applied','restored','abandoned')),
+                owner TEXT NOT NULL DEFAULT '',
                 boot_id TEXT NOT NULL DEFAULT 'unknown',
                 created_at REAL NOT NULL,
                 updated_at REAL NOT NULL,
@@ -71,6 +72,8 @@ class RecoveryJournal:
         columns = {row[1] for row in self._db.execute("PRAGMA table_info(operations)")}
         if "boot_id" not in columns:
             self._db.execute("ALTER TABLE operations ADD COLUMN boot_id TEXT NOT NULL DEFAULT 'unknown'")
+        if "owner" not in columns:
+            self._db.execute("ALTER TABLE operations ADD COLUMN owner TEXT NOT NULL DEFAULT ''")
         self._db.commit()
         try:
             os.chmod(self.path, 0o600)
@@ -78,19 +81,25 @@ class RecoveryJournal:
             pass
 
     def prepare(self, *, action_type: str, pid: int, process_create_time: float,
-                previous_state: dict[str, Any], requested_state: dict[str, Any]) -> str:
-        """Durably persist the rollback snapshot before an OS mutation."""
+                previous_state: dict[str, Any], requested_state: dict[str, Any],
+                owner: str = "") -> str:
+        """Durably persist the rollback snapshot before an OS mutation.
+
+        ``owner`` names the accountable source (contract name, operator
+        command, ...) so every modification has a clear owner in its receipt.
+        """
         op_id = uuid.uuid4().hex
         now = time.time()
         with self._lock, self._db:
             self._db.execute(
                 "INSERT INTO operations "
                 "(operation_id, action_type, pid, process_create_time, previous_state, "
-                "requested_state, status, boot_id, created_at, updated_at, error) "
-                "VALUES (?, ?, ?, ?, ?, ?, 'prepared', ?, ?, ?, '')",
+                "requested_state, status, owner, boot_id, created_at, updated_at, error) "
+                "VALUES (?, ?, ?, ?, ?, ?, 'prepared', ?, ?, ?, ?, '')",
                 (op_id, action_type, int(pid), float(process_create_time),
                  json.dumps(previous_state, sort_keys=True),
-                 json.dumps(requested_state, sort_keys=True), current_boot_id(), now, now),
+                 json.dumps(requested_state, sort_keys=True), str(owner),
+                 current_boot_id(), now, now),
             )
         return op_id
 
@@ -127,15 +136,35 @@ class RecoveryJournal:
             if cur.rowcount != 1:
                 raise ValueError(f"operation {operation_id} is not in {old} state")
 
-    def pending(self) -> list[dict[str, Any]]:
-        """Return prepared/applied operations in reverse creation order."""
+    @staticmethod
+    def _row_to_dict(row) -> dict[str, Any]:
+        return {**dict(row), "previous_state": json.loads(row["previous_state"]),
+                "requested_state": json.loads(row["requested_state"])}
+
+    def get(self, operation_id: str) -> dict[str, Any] | None:
+        """Return the full receipt for one operation, or None."""
         with self._lock:
-            rows = self._db.execute(
-                "SELECT * FROM operations WHERE status IN ('prepared','applied') "
-                "ORDER BY created_at DESC, rowid DESC"
-            ).fetchall()
-        return [{**dict(row), "previous_state": json.loads(row["previous_state"]),
-                 "requested_state": json.loads(row["requested_state"])} for row in rows]
+            row = self._db.execute(
+                "SELECT * FROM operations WHERE operation_id=?", (operation_id,)
+            ).fetchone()
+        return self._row_to_dict(row) if row is not None else None
+
+    def pending(self, owner: str | None = None) -> list[dict[str, Any]]:
+        """Return prepared/applied operations in reverse creation order,
+        optionally restricted to one owner."""
+        with self._lock:
+            if owner is None:
+                rows = self._db.execute(
+                    "SELECT * FROM operations WHERE status IN ('prepared','applied') "
+                    "ORDER BY created_at DESC, rowid DESC"
+                ).fetchall()
+            else:
+                rows = self._db.execute(
+                    "SELECT * FROM operations WHERE status IN ('prepared','applied') "
+                    "AND owner=? ORDER BY created_at DESC, rowid DESC",
+                    (owner,),
+                ).fetchall()
+        return [self._row_to_dict(row) for row in rows]
 
     def recover_pending(self, restore: Callable[[str, int, dict[str, Any]], bool]) -> dict[str, int]:
         """Attempt safe recovery of unfinished operations in reverse order.
@@ -155,6 +184,12 @@ class RecoveryJournal:
             try:
                 process = psutil.Process(int(record["pid"]))
                 if abs(process.create_time() - float(record["process_create_time"])) >= 0.01:
+                    counts["skipped"] += 1
+                    continue
+                if not _current_matches_recorded_state(record, process):
+                    # A third state: someone else changed this process after
+                    # ARC. Never blindly overwrite it — leave the record
+                    # pending for an operator via `arc recovery`.
                     counts["skipped"] += 1
                     continue
                 if restore(record["action_type"], int(record["pid"]), record["previous_state"]):
@@ -177,6 +212,40 @@ class RecoveryJournal:
         self.close()
 
 
+def _current_matches_recorded_state(record: dict[str, Any], process) -> bool:
+    """True if the process is in the state ARC applied or originally found.
+
+    Recovery may safely proceed (idempotently) in either case. A mismatch
+    with both means an external actor owns the current state. Unknown
+    action types defer to the restore callback, as before.
+    """
+    action = record.get("action_type")
+    previous = record.get("previous_state") or {}
+    requested = record.get("requested_state") or {}
+    try:
+        if action == "set_nice":
+            current = process.nice()
+            return current in (requested.get("nice"), previous.get("nice"))
+        if action == "set_affinity":
+            current = sorted(process.cpu_affinity())
+            return (current == sorted(requested.get("cpus") or [])
+                    or current == sorted(previous.get("cpus") or []))
+        if action == "suspend":
+            current = process.status()
+            return current == psutil.STATUS_STOPPED or current == previous.get("status")
+        if action == "cgroup_limit":
+            with open(f"/proc/{int(record['pid'])}/cgroup", encoding="utf-8") as f:
+                entries = [line.strip() for line in f if line.strip().startswith("0::")]
+            if not entries:
+                return False
+            root = os.path.realpath("/sys/fs/cgroup")
+            current = os.path.realpath(os.path.join(root, entries[0][3:].lstrip("/")))
+            return current in {requested.get("cgroup_path"), previous.get("cgroup_path")}
+    except (psutil.Error, OSError, ValueError, TypeError, KeyError):
+        return False
+    return True
+
+
 def restore_process_state(action_type: str, pid: int, previous_state: dict[str, Any]) -> bool:
     """Restore supported process state from a journal snapshot.
 
@@ -186,15 +255,25 @@ def restore_process_state(action_type: str, pid: int, previous_state: dict[str, 
     try:
         process = psutil.Process(pid)
         if action_type == "set_nice":
-            process.nice(int(previous_state["nice"]))
+            target = int(previous_state["nice"])
+            process.nice(target)
+            return process.nice() == target  # verified, not assumed
         elif action_type == "set_affinity":
-            process.cpu_affinity([int(cpu) for cpu in previous_state["cpus"]])
+            target = [int(cpu) for cpu in previous_state["cpus"]]
+            process.cpu_affinity(target)
+            return sorted(process.cpu_affinity()) == sorted(target)
         elif action_type == "suspend":
             if previous_state.get("status") != psutil.STATUS_STOPPED:
                 import signal
                 if not hasattr(signal, "SIGCONT"):
                     return False
                 process.send_signal(signal.SIGCONT)
+                # The resumed state is not instantaneous on every OS; poll briefly.
+                for _ in range(10):
+                    if process.status() != psutil.STATUS_STOPPED:
+                        break
+                    time.sleep(0.05)
+                return process.status() != psutil.STATUS_STOPPED
         elif action_type == "cgroup_limit":
             root = os.path.realpath("/sys/fs/cgroup")
             original_path = os.path.realpath(str(previous_state["cgroup_path"]))

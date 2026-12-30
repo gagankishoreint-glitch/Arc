@@ -14,6 +14,7 @@ with itself and monitoring stays responsive while actions run.
 
 from __future__ import annotations
 
+import inspect
 import queue
 import threading
 import time
@@ -38,6 +39,14 @@ class ArcEngine:
         self.contracts = [ContractRuntime(c) for c in contracts if c.enabled]
         self.monitor = monitor or RealMonitor()
         self.executor = executor or BaseExecutor()
+        # Ownership plumbing: executors implementing apply(..., owner=...)
+        # record the accountable contract directly; legacy executors get
+        # their changes stamped by the engine after apply (see _activate).
+        try:
+            params = inspect.signature(self.executor.apply).parameters
+            self._executor_accepts_owner = "owner" in params
+        except (TypeError, ValueError):
+            self._executor_accepts_owner = False
         self.log = log or ExecutionLog()
         self.interval = interval
         self._events: "queue.Queue" = queue.Queue()
@@ -101,8 +110,57 @@ class ArcEngine:
         self.log.record(EventKind.TRIGGER_ON.value, c.name, ts=wall_ts,
                         trigger=c.trigger.type, desc=c.description)
         all_changes = []
+        last_error = ""
         for action in c.actions:
-            result = self.executor.apply(action, self.last_sample)
+            atype = action.get("type", "?") if isinstance(action, dict) else "?"
+            try:
+                if self._executor_accepts_owner:
+                    result = self.executor.apply(action, self.last_sample, owner=c.name)
+                else:
+                    result = self.executor.apply(action, self.last_sample)
+                    for change in result.changes:
+                        if not getattr(change, "owner", ""):
+                            try:
+                                change.owner = c.name
+                            except Exception:
+                                pass
+            except Exception as e:
+                # Fault containment: an executor exception must never kill the
+                # coordinator or orphan changes already made by earlier
+                # actions in this activation. Roll those back now; anything
+                # that cannot be rolled back is retained for retry.
+                err = f"{type(e).__name__}: {e}"
+                self.log.record(EventKind.WARN.value, c.name, ts=time.time(),
+                                action=atype,
+                                reason=f"action raised {err}; rolling back "
+                                       f"{len(all_changes)} change(s)")
+                retained = []
+                for change in reversed(all_changes):
+                    try:
+                        ok = bool(self.executor.restore(change))
+                    except Exception as restore_err:  # keep going: try the rest
+                        ok = False
+                        err = f"{err}; rollback raised {type(restore_err).__name__}: {restore_err}"
+                    if not ok:
+                        retained.append(change)
+                retained.reverse()
+                with self._lock:
+                    rt.applied_changes = retained
+                    rt.last_error = err
+                    if retained:
+                        # Un-rolled-back changes stay tracked: trigger-clear
+                        # and shutdown will retry their restoration.
+                        rt.state = State.ACTIVE
+                        rt.activated_at = time.monotonic()
+                        rt.activations += 1
+                        rt.clear_since = None
+                    else:
+                        rt.state = State.IDLE
+                        rt.met_since = None
+                        rt.clear_since = None
+                        rt.activated_at = None
+                        rt.cooldown_until = time.monotonic() + c.cooldown_sec
+                return
             # A failed multi-target action may still have changed earlier targets.
             # Preserve every returned change so shutdown/trigger-clear can undo it.
             all_changes.extend(result.changes)
@@ -111,10 +169,12 @@ class ArcEngine:
                                 action=action["type"], targets=summarize_changes(result.changes),
                                 note=result.message)
             else:
+                last_error = result.message or f"action {action['type']} {result.status}"
                 self.log.record(EventKind.ACTION_SKIPPED.value, c.name, ts=time.time(),
                                 action=action["type"], reason=result.message)
         with self._lock:
             rt.applied_changes = all_changes
+            rt.last_error = last_error
             rt.state = State.ACTIVE
             rt.activated_at = time.monotonic()
             rt.activations += 1
@@ -130,8 +190,14 @@ class ArcEngine:
             rt.applied_changes = []
         restored = 0
         failed_changes = []
+        restore_error = ""
         for change in reversed(changes):
-            if self.executor.restore(change):
+            try:
+                ok = bool(self.executor.restore(change))
+            except Exception as e:  # a raising restore is a failed restore
+                ok = False
+                restore_error = f"{type(e).__name__}: {e}"
+            if ok:
                 restored += 1
             else:
                 failed_changes.append(change)
@@ -146,9 +212,11 @@ class ArcEngine:
                 # Keep the contract active and its remaining recovery records.
                 # The clear-trigger path will schedule another restoration attempt.
                 rt.applied_changes = list(reversed(failed_changes))
+                rt.last_error = restore_error or f"restoration incomplete: {restored}/{len(changes)}"
                 rt.state = State.ACTIVE
                 rt.clear_since = time.monotonic() - 1.0
             else:
+                rt.last_error = ""
                 rt.state = State.IDLE
                 rt.met_since = None
                 rt.clear_since = None
@@ -162,7 +230,8 @@ class ArcEngine:
             try:
                 self._sample_once()
             except Exception as e:  # keep the loop alive no matter what
-                self.log.record(EventKind.WARN.value, "_sampler", reason=str(e))
+                self.log.record(EventKind.WARN.value, "_sampler",
+                                reason=f"{type(e).__name__}: {e}")
             self._stop.wait(self.interval)
 
     def _process_events(self):
@@ -170,14 +239,26 @@ class ArcEngine:
             kind, rt, wall_ts = self._events.get_nowait()
         except queue.Empty:
             return
-        if kind == "on" and rt.state == State.PENDING:
-            if time.monotonic() < rt.cooldown_until:
-                rt.state = State.IDLE
-                rt.met_since = None
-                return
-            self._activate(rt, wall_ts)
-        elif kind == "off" and rt.state == State.ACTIVE:
-            self._deactivate(rt, wall_ts)
+        try:
+            if kind == "on" and rt.state == State.PENDING:
+                if time.monotonic() < rt.cooldown_until:
+                    rt.state = State.IDLE
+                    rt.met_since = None
+                    return
+                self._activate(rt, wall_ts)
+            elif kind == "off" and rt.state == State.ACTIVE:
+                self._deactivate(rt, wall_ts)
+        except Exception as e:
+            # Last-resort containment: never let a dispatch error kill the
+            # coordinator loop or strand a contract in PENDING forever.
+            self.log.record(EventKind.WARN.value, "_coordinator",
+                            reason=f"{type(e).__name__}: {e}")
+            with self._lock:
+                rt.last_error = f"{type(e).__name__}: {e}"
+                if rt.state == State.PENDING:
+                    rt.state = State.IDLE
+                    rt.met_since = None
+                    rt.cooldown_until = time.monotonic() + rt.contract.cooldown_sec
 
     def run(self, duration: Optional[float] = None):
         """Run the engine. Blocks until duration elapses or stop() is called."""

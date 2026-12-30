@@ -2,6 +2,8 @@ import os
 import signal
 import sys
 import threading
+
+import pytest
 import time
 from unittest import mock
 
@@ -115,3 +117,49 @@ class TestSimulateDuration:
                        "--speed", "20", "--log-dir", os.path.join(d, "logs")])
             assert rc == 0
             assert time.time() - t0 < 15  # must not run forever
+
+
+class TestStage5Hardening:
+    def test_logger_entries_are_bounded(self):
+        from arc.logger import ExecutionLog
+
+        log = ExecutionLog(echo=False, max_entries=5)
+        for i in range(12):
+            log.record("TEST", "c", note=i)
+        assert len(log.entries) == 5
+        assert log.entries[0]["note"] == 7   # oldest dropped, newest kept
+        assert log.entries[-1]["note"] == 11
+
+    def test_logger_rejects_nonpositive_bound(self):
+        from arc.logger import ExecutionLog
+
+        with pytest.raises(ValueError):
+            ExecutionLog(echo=False, max_entries=0)
+
+    def test_wsl_battery_charging_states_are_plugged(self):
+        for status in (2, 3, 6, 7, 8, 9):
+            b = parse_wsl_battery(f"80,{status}")
+            assert b.plugged is True, status
+        for status in (1, 4, 5):
+            b = parse_wsl_battery(f"80,{status}")
+            assert b.plugged is False, status
+        # undefined / best-estimate: honest unknown, never a guessed False
+        assert parse_wsl_battery("80,10").plugged is None
+        assert parse_wsl_battery("80,11").plugged is None
+
+    def test_wsl_battery_ignores_failed_invocation(self):
+        from arc.monitors import wsl_battery
+
+        class R:
+            def __init__(self, rc, out):
+                self.returncode = rc
+                self.stdout = out
+
+        def fake_run(argv, **kw):
+            if argv[0] == "powershell.exe":
+                return R(1, "50,1")     # failed call: garbage must be ignored
+            return R(0, "50,6")         # pwsh fallback: charging
+
+        with mock.patch("subprocess.run", side_effect=fake_run):
+            b = wsl_battery()
+        assert b.percent == 50.0 and b.plugged is True

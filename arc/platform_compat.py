@@ -8,6 +8,7 @@ This keeps one code base working on Linux, WSL, macOS and Windows.
 from __future__ import annotations
 
 import os
+import signal
 import sys
 
 import psutil
@@ -57,8 +58,10 @@ def supports_affinity() -> bool:
 
 
 def supports_suspend() -> bool:
-    """SIGSTOP/SIGCONT based suspend is POSIX-only."""
-    return is_posix()
+    """SIGSTOP/SIGCONT based suspend is POSIX-only *and* needs both signals
+    to actually exist (they are absent on Windows)."""
+    return (is_posix() and getattr(signal, "SIGSTOP", None) is not None
+            and getattr(signal, "SIGCONT", None) is not None)
 
 
 def supports_cgroups() -> bool:
